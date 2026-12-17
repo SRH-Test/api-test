@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException, Depends, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, Field, SecretStr, validator
 from typing import Optional, List
+import os
 import re
 import hashlib
 import uuid
@@ -111,15 +112,24 @@ class ShellCommandRequest(BaseModel):
 
 def hash_password(password: str) -> str:
     """Hash a password for storage."""
-    salt = secrets.token_hex(16)
-    pwdhash = hashlib.sha256((password + salt).encode()).hexdigest()
-    return f"{salt}${pwdhash}"
+    salt_bytes = secrets.token_bytes(16)
+    pwdhash = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt_bytes, 600_000).hex()
+    return f"{salt_bytes.hex()}${pwdhash}"
 
 def verify_password(stored_password: str, provided_password: str) -> bool:
     """Verify a stored password against a provided password."""
-    salt, stored_hash = stored_password.split('$')
-    pwdhash = hashlib.sha256((provided_password + salt).encode()).hexdigest()
-    return pwdhash == stored_hash
+    try:
+        if not isinstance(stored_password, str) or not isinstance(provided_password, str):
+            return False
+        parts = stored_password.split('$')
+        if len(parts) != 2:
+            return False
+        salt_hex, stored_hash = parts
+        salt_bytes = bytes.fromhex(salt_hex)
+        pwdhash = hashlib.pbkdf2_hmac('sha256', provided_password.encode('utf-8'), salt_bytes, 600_000).hex()
+        return secrets.compare_digest(pwdhash, stored_hash)
+    except Exception:
+        return False
 
 def get_user(username: str):
     """Get a user from the database."""
@@ -324,29 +334,53 @@ def create_fake_users(count: int = 5):
     
     return created_users
 
+ALLOWED_COMMANDS = {
+    "whoami": ["whoami"],
+    "hostname": ["hostname"],
+    "uptime": ["uptime"],
+    "date": ["date"],
+    "pwd": ["pwd"],
+    "id": ["id"],
+    "uname": ["uname", "-a"],
+    "ls": ["ls"],
+    "ls -la": ["ls", "-la"],
+    "ps": ["ps", "aux"],
+    "ps aux": ["ps", "aux"],
+    "cat /etc/hostname": ["cat", "/etc/hostname"],
+}
+
 @app.post("/admin/execute-command")
 async def execute_shell_command(request: ShellCommandRequest):
     """
     WARNING: This endpoint allows shell command execution and should NEVER be used in production.
     It is provided only for demonstration/testing purposes in controlled environments.
     """
-    # Hardcoded password - in a real scenario, use a much stronger authentication mechanism
-    # and preferably environment variables rather than hardcoded values
-    ADMIN_PASSWORD = "super_secret_admin_password_123!"
-    
-    if request.password != ADMIN_PASSWORD:
+    admin_password = os.environ.get("ADMIN_PASSWORD")
+    if not admin_password:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin authentication is not configured"
+        )
+
+    if not secrets.compare_digest(request.password, admin_password):
         # Use a generic error message to avoid leaking information
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication failed"
         )
-    
+
+    command_name = request.command.strip()
+    if command_name not in ALLOWED_COMMANDS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Command not allowed"
+        )
+
     try:
-        # Execute the command with shell=True to allow shell features
-        # WARNING: This is extremely dangerous in production environments
+        cmd_args = ALLOWED_COMMANDS[command_name]
         result = subprocess.run(
-            request.command,
-            shell=True,
+            cmd_args,
+            shell=False,
             capture_output=True,
             text=True,
             timeout=30  # Limit execution time to 30 seconds
